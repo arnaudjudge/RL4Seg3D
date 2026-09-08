@@ -72,9 +72,16 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("output", help="output_path of the sweep (the dir holding csv/)")
     p.add_argument("lists", nargs="+", help="case list csv(s), or a directory of them")
+    p.add_argument("--todo", action="store_true",
+                   help="list the cases that are neither completed nor failed, marking which "
+                        "are held by a task and which have not been started")
+    p.add_argument("--todo-list", metavar="OUT.csv", default=None,
+                   help="write those outstanding cases as a case list, to run them directly")
     p.add_argument("--retry-list", metavar="OUT.csv", default=None,
                    help="write a case list of just the cases that failed for a reason a bigger "
                         "allocation could fix (OOM, walltime), for a targeted retry tier")
+    p.add_argument("--limit", type=int, default=30,
+                   help="how many ids to print with --todo (default: 30)")
     p.add_argument("--failures", action="store_true",
                    help="also summarise <output>/failures/*.csv by error type")
     args = p.parse_args()
@@ -118,6 +125,30 @@ def main():
     unlisted = (settled | held) - set().union(*(case_ids(c) for c in csvs))
     if unlisted:
         print(f"\n{len(unlisted)} claim(s) not in any listed case list")
+
+    if args.todo or args.todo_list:
+        # settled covers done AND failed, so what it does not cover is exactly the work still
+        # owed: an empty claim means a task holds it, no claim at all means nobody has taken it
+        outstanding, parts = [], []
+        for csv in csvs:
+            df = pd.read_csv(csv, low_memory=False)
+            col = next(c for c in ID_COLUMNS if c in df.columns)
+            todo = df[~df[col].astype(str).isin(settled)]
+            parts.append(todo)
+            outstanding += [(csv.name, str(v)) for v in todo[col]]
+        if args.todo:
+            print(f"\n{len(outstanding)} case(s) neither completed nor failed:")
+            for name, cid in outstanding[:args.limit]:
+                state = "held (claimed, unfinished)" if cid in held else "not started"
+                print(f"  {cid:<24}{state:<28}{name}")
+            if len(outstanding) > args.limit:
+                print(f"  ... {len(outstanding) - args.limit} more "
+                      f"(raise --limit to see them)")
+        if args.todo_list:
+            todo = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+            Path(args.todo_list).parent.mkdir(parents=True, exist_ok=True)
+            todo.to_csv(args.todo_list, index=False)
+            print(f"\nwrote {len(todo)} outstanding case(s) to {args.todo_list}")
 
     if args.retry_list:
         # Only the failures a larger allocation could fix. Cases never attempted are deliberately

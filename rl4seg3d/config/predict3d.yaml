@@ -136,13 +136,15 @@ save_as_gif: True
 #
 # There is deliberately no lease: release abandoned (empty) claims when you choose, with
 #   find <output_path>/csv -type f -empty -delete
-# Aggregate into one table with (writing OUTSIDE the csv dir, or find picks the table up
-# mid-write). `tail -q` is not optional: -exec ... + passes files in batches, and tail given
-# more than one file precedes each with a '==> name <==' banner that would land in the table.
-# '! -empty' skips unfilled claims, so the row count is the number of cases actually done.
-#   OUT=$PWD/all.csv; cd <output_path>/csv
-#   find . -name '*.csv' ! -empty | head -1 | xargs head -1 > "$OUT"
-#   find . -name '*.csv' ! -empty -exec tail -q -n +2 {} + >> "$OUT"
+# Aggregate into one table with
+#   python merge_case_csvs.py <output_path>/csv -o all.csv
+# and merge several sweeps, or several clusters, by passing the tables back to it.
+#
+# Concatenating the bodies with `tail` instead is wrong in two ways that parse without
+# complaint: a failed case fills its claim with case_id,failed,error_type,error rather than
+# case_id,view_id,n_frames,..., so its row lands under the wrong columns; and claims written
+# before 48e10e6 have no header at all, so `tail -n +2` drops their only data row. The script
+# matches columns by name and recognises both shapes.
 write_case_csv: True
 
 # also write each case's per-net reward maps as one 4D `_merged_all_rewards.nii.gz`

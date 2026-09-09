@@ -136,9 +136,13 @@ save_as_gif: True
 #
 # There is deliberately no lease: release abandoned (empty) claims when you choose, with
 #   find <output_path>/csv -type f -empty -delete
-# Aggregate into one table with
-#   find <output_path>/csv -name '*.csv' | head -1 | xargs head -1 > all.csv
-#   find <output_path>/csv -name '*.csv' -exec tail -n +2 {} + >> all.csv
+# Aggregate into one table with (writing OUTSIDE the csv dir, or find picks the table up
+# mid-write). `tail -q` is not optional: -exec ... + passes files in batches, and tail given
+# more than one file precedes each with a '==> name <==' banner that would land in the table.
+# '! -empty' skips unfilled claims, so the row count is the number of cases actually done.
+#   OUT=$PWD/all.csv; cd <output_path>/csv
+#   find . -name '*.csv' ! -empty | head -1 | xargs head -1 > "$OUT"
+#   find . -name '*.csv' ! -empty -exec tail -q -n +2 {} + >> "$OUT"
 write_case_csv: True
 
 # also write each case's per-net reward maps as one 4D `_merged_all_rewards.nii.gz`

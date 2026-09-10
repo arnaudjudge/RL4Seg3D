@@ -12,6 +12,74 @@ from tqdm import tqdm
 KNOWN_VIEWS = ("a2c", "a3c", "a4c")
 
 
+# DICOM PhysicalUnitsXDirection: 3 means centimetres, the only unit these probes report.
+_DICOM_UNITS_CM = 3
+
+
+def load_input(path):
+    """Read a NIfTI or DICOM sequence as ``(image (X, Y, T) float32, spacing, affine)``.
+
+    Both formats reach the model on the same footing, so nothing downstream needs to know
+    which it was. Spacing is in millimetres either way.
+    """
+    path = Path(path)
+    if path.suffix.lower() == ".dcm" or "".join(path.suffixes[-2:]).lower() not in (
+            ".nii", ".nii.gz") and path.suffix.lower() != ".nii":
+        return _load_dicom(path)
+    nii = nib.load(path)
+    return nii.get_fdata().astype(np.float32), nii.header.get_zooms()[:3], nii.affine
+
+
+def _load_dicom(path):
+    """Ultrasound DICOM -> the same (X, Y, T) layout a NIfTI of this dataset has.
+
+    Three things these files make necessary, all observed rather than assumed:
+
+    * frames are RGB (the probe burns in overlays), so channels are averaged to grey;
+    * neither PixelSpacing nor ImagerPixelSpacing is present -- the only calibration is
+      ``SequenceOfUltrasoundRegions[0].PhysicalDeltaX/Y``, in CENTIMETRES, hence the x10;
+    * ``pixel_array`` is (T, rows, cols), which transposes to (cols, rows, T).
+
+    Falls back to 1mm isotropic if a file carries no calibration at all, which makes the
+    resample a no-op rather than a wrong guess -- and says so, loudly.
+    """
+    import pydicom
+
+    dcm = pydicom.dcmread(str(path))
+    arr = dcm.pixel_array
+    if arr.ndim > 3:
+        arr = arr.mean(-1)
+
+    spacing = None
+    if "PixelSpacing" in dcm:
+        # DICOM orders this [row spacing, column spacing]; the array is transposed to
+        # (cols, rows, T) below, so column spacing has to come first.
+        row, col = (float(v) for v in dcm.PixelSpacing)
+        spacing = [col, row, 1.0]
+    elif "ImagerPixelSpacing" in dcm:
+        row, col = (float(v) for v in dcm.ImagerPixelSpacing)
+        spacing = [col, row, 1.0]
+    elif "SequenceOfUltrasoundRegions" in dcm:
+        region = dcm.SequenceOfUltrasoundRegions[0]
+        dx, dy = getattr(region, "PhysicalDeltaX", None), getattr(region, "PhysicalDeltaY", None)
+        if dx is not None and dy is not None:
+            units = getattr(region, "PhysicalUnitsXDirection", _DICOM_UNITS_CM)
+            if units != _DICOM_UNITS_CM:
+                raise ValueError(
+                    f"{path.name}: ultrasound region spacing is in units code {units}, not "
+                    f"centimetres ({_DICOM_UNITS_CM}); the conversion below would be wrong."
+                )
+            spacing = [abs(float(dx)) * 10, abs(float(dy)) * 10, 1.0]
+    if spacing is None:
+        print(f"WARNING: {path.name} carries no pixel calibration; assuming 1mm isotropic, "
+              f"which will segment at the wrong scale.")
+        spacing = [1.0, 1.0, 1.0]
+
+    image = arr.transpose((2, 1, 0)).astype(np.float32)  # (T, rows, cols) -> (cols, rows, T)
+    affine = np.diag([spacing[0], spacing[1], spacing[2], 1.0])
+    return image, tuple(spacing), affine
+
+
 def find_view(path):
     """Pick the view out of a case's path, the way the rest of the project does.
 
@@ -63,17 +131,16 @@ def equalize(img):
     return out
 
 
-def adjust_image(img_nii, equalize_hist=False):
+def adjust_image(img, spacing, equalize_hist=False):
     """
     Normalize image and rescale to target spacing (0.37 mm in-plane).
     """
-    img = img_nii.get_fdata().astype(np.float32)
-    img /= img.max() if img.max() > 0 else 1.0  # normalize safely
+    img = np.asarray(img, dtype=np.float32)
+    img = img / (img.max() if img.max() > 0 else 1.0)  # normalize safely
     if equalize_hist:
         # Before the resample, matching the order in predict_3d.py's dataset.
         img = equalize(img).astype(np.float32)
 
-    spacing = img_nii.header.get_zooms()[:3]
     H, W, T = img.shape
 
     # --- Rescale in-plane spacing to 0.37 mm ---
@@ -126,6 +193,48 @@ def resolve_device(requested=None):
     return torch.device("cpu")
 
 
+# Label colours, matching the overlays the rest of the project draws
+# (gif_compare_prev_model.py, eval_from_nifti_3D.py): LV green, myocardium red.
+_LABEL_COLOURS = {1: (0, 255, 0), 2: (255, 0, 0)}
+_OVERLAY_ALPHA = 0.35
+
+
+def save_overlay_gif(image, seg, path, duration_ms=100):
+    """Write an animated overlay of ``seg`` on ``image``, both (X, Y, T) on the same grid.
+
+    Frames are transposed for display, as every figure in this project is, so the result is
+    oriented the way the gifs from gif_compare_prev_model.py are.
+
+    Pillow rather than matplotlib: it is the lighter dependency of the two and writes GIFs
+    directly, and either way this is imported only when --gif is passed, so the script still
+    runs in an environment that has neither.
+    """
+    try:
+        from PIL import Image
+    except ImportError:  # pragma: no cover - depends on the caller's environment
+        raise SystemExit("--gif needs Pillow installed (pip install pillow)")
+
+    img = np.asarray(image, dtype=np.float32)
+    lo, hi = float(img.min()), float(img.max())
+    grey = (img - lo) / (hi - lo) if hi > lo else np.zeros_like(img)
+    grey = (grey * 255).astype(np.uint8)
+
+    frames = []
+    for t in range(img.shape[2]):
+        rgb = np.repeat(grey[..., t].T[..., None], 3, axis=-1).astype(np.float32)
+        mask = seg[..., t].T
+        for label, colour in _LABEL_COLOURS.items():
+            selected = mask == label
+            if selected.any():
+                rgb[selected] = ((1 - _OVERLAY_ALPHA) * rgb[selected]
+                                 + _OVERLAY_ALPHA * np.array(colour, dtype=np.float32))
+        frames.append(Image.fromarray(rgb.astype(np.uint8)))
+
+    frames[0].save(path, save_all=True, append_images=frames[1:],
+                   duration=duration_ms, loop=0, optimize=True)
+    print(f"Saved gif: {path}")
+
+
 def call_model(model, img_tensor, view, tta):
     """Run the model, whether or not it takes a view.
 
@@ -154,9 +263,10 @@ def reward_names(model, count):
 
 
 def process_single_file(input_path, output_dir, model, tta=True, view=None,
-                        equalize_hist=False, device="cuda"):
-    img_nii = nib.load(input_path)
-    img, original_spacing, original_shape = adjust_image(img_nii, equalize_hist=equalize_hist)
+                        equalize_hist=False, device="cuda", gif=False):
+    raw, spacing, affine = load_input(input_path)
+    img, original_spacing, original_shape = adjust_image(raw, spacing,
+                                                         equalize_hist=equalize_hist)
 
     H, W, T = img.shape
     if T > min(H, W):
@@ -168,14 +278,15 @@ def process_single_file(input_path, output_dir, model, tta=True, view=None,
 
     output_dir = Path(output_dir)
     output_dir.mkdir(exist_ok=True, parents=True)
-    in_name = Path(input_path).stem.replace('.nii', '')  # handle .nii and .nii.gz
+    in_name = Path(input_path).name.split('.')[0]  # handles .nii, .nii.gz and .dcm
 
     def save(array, suffix, order):
         restored = restore_image(array, original_shape, order=order)
         if order == "nearest":
             restored = restored.astype(np.uint8)
-        nib.save(nib.Nifti1Image(restored, affine=img_nii.affine),
+        nib.save(nib.Nifti1Image(restored, affine=affine),
                  output_dir / f"{in_name}_{suffix}.nii.gz")
+        return restored
 
     # A segmentation-only package returns the mask alone; the full one returns
     # (mask, fused reward, per-net rewards). Both are accepted so the same command works
@@ -187,7 +298,12 @@ def process_single_file(input_path, output_dir, model, tta=True, view=None,
 
     # Nearest for the label map, linear for the reward maps: resampling labels linearly
     # would fabricate boundary classes.
-    save(seg.cpu().numpy(), "segmentation", "nearest")
+    restored_seg = save(seg.cpu().numpy(), "segmentation", "nearest")
+
+    if gif:
+        # `raw` is the untouched input, so the overlay is drawn on the image as it arrived
+        # rather than on the normalised, resampled copy the model saw.
+        save_overlay_gif(raw, restored_seg, output_dir / f"{in_name}.gif")
 
     if per_net is not None:
         save(fused.cpu().numpy(), "reward_fusion", "linear")
@@ -200,8 +316,10 @@ def process_single_file(input_path, output_dir, model, tta=True, view=None,
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run lightweight TorchScript RL4Seg model on a NIfTI image or folder")
-    parser.add_argument("--input", "-i", required=True, help="Path to input NIfTI image or folder")
+    parser = argparse.ArgumentParser(
+        description="Run lightweight TorchScript RL4Seg model on a NIfTI or DICOM sequence")
+    parser.add_argument("--input", "-i", required=True,
+                        help="Path to an input NIfTI or DICOM sequence, or a folder of them")
     parser.add_argument("--output", "-o", required=True, help="Path to save output NIfTI files")
     parser.add_argument("--ckpt", "-c", default='./data/checkpoints/rl4seg3d_torchscript_TTA.pt',
                         help="Path to TorchScript checkpoint. Default is ./data/checkpoints/rl4seg3d_torchscript_TTA.pt")
@@ -215,6 +333,9 @@ def main():
                              "before inference. The training images were normalised this way, "
                              "so raw images need it -- but images from an already-normalised "
                              "dataset must NOT be equalized twice.")
+    parser.add_argument("--gif", "-g", action="store_true",
+                        help="Also write <case>.gif: the input sequence with the "
+                             "segmentation overlaid. Needs Pillow.")
     parser.add_argument("--device", "-d", default=None,
                         help="Device to run on (cuda, cuda:1, mps, cpu). Defaults to cuda "
                              "when one is visible, else cpu. NOTE: TTA is 25 full "
@@ -239,31 +360,38 @@ def main():
             return None
         view = find_view(path)
         if view is None:
+            extra = ""
+            if Path(path).suffix.lower() == ".dcm":
+                # Checked against a real study: these files carry no view anywhere -- not in
+                # SeriesDescription, ProtocolName, ViewPosition, nor any other string tag.
+                extra = (" DICOM files from this source carry no view tag at all, so --view "
+                         "is the only way to supply it.")
             raise ValueError(
                 f"No view (one of {KNOWN_VIEWS}) found in the path of {path}, and this model "
-                f"is view-conditioned. Pass --view explicitly."
+                f"is view-conditioned. Pass --view explicitly.{extra}"
             )
         return view
 
     input_path = Path(args.input)
     if input_path.is_dir():
-        nii_files = sorted(list(input_path.rglob("*.nii")) + list(input_path.rglob("*.nii.gz")))
+        nii_files = sorted(list(input_path.rglob("*.nii")) + list(input_path.rglob("*.nii.gz"))
+                           + list(input_path.rglob("*.dcm")))
         if not nii_files:
-            print(f"No NIfTI files found recursively in {input_path}")
+            print(f"No NIfTI or DICOM files found recursively in {input_path}")
             return
-        print(f"Found {len(nii_files)} NIfTI files in {input_path}"
+        print(f"Found {len(nii_files)} file(s) in {input_path}"
               f"\nProcessing WITH{'OUT' if not args.no_tta else ''} Test-time augmentation (TTA)")
         for file in tqdm(nii_files, desc="Processing files", ncols=80):
             try:
                 # beware of negation logic for no_tta arg
                 process_single_file(file, args.output, model, args.no_tta, view_for(file),
-                                    args.equalize, device)
+                                    args.equalize, device, args.gif)
             except Exception as e:
                 print(f"Failed on {file}: {e}")
     else:
         print(f"Processing WITH{'OUT' if not args.no_tta else ''} Test-time augmentation (TTA)")
         process_single_file(args.input, args.output, model, args.no_tta,
-                            view_for(args.input), args.equalize, device)
+                            view_for(args.input), args.equalize, device, args.gif)
 
     print(f"\nOutputs saved to {args.output}")
 

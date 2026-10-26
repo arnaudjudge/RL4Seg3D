@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from medpy.metric import dc, hd
 
-from rl4seg3d.utils.Metrics import is_anatomically_valid, mitral_valve_distance
+from rl4seg3d.utils.Metrics import is_anatomically_valid, mitral_valve_distance, apex_distance
 from rl4seg3d.utils.temporal_metrics import check_temporal_validity
 from vital.data.camus.config import Label
 from vital.data.config import LabelEnum
@@ -113,6 +113,11 @@ def full_test_metrics(y_pred_as_batch, gt_as_batch, voxel_spacing, device, prefi
     if verbose:
         print(f"LM dist took {round(time.time() - start_time, 4)} (s).")
 
+    start_time = time.time()
+    apex_metrics = apex_distance(y_pred_as_batch, gt_as_batch, voxel_spacing[0])
+    if verbose:
+        print(f"Apex dist took {round(time.time() - start_time, 4)} (s).")
+
     logs = {
         f"{prefix}/anat_valid": torch.tensor(int(all(anat_errors)), device=device),
         f"{prefix}/anat_valid_frames": torch.tensor(anat_errors, device=device, dtype=float).mean(),
@@ -124,6 +129,7 @@ def full_test_metrics(y_pred_as_batch, gt_as_batch, voxel_spacing, device, prefi
     logs.update({f"{prefix}/{k}": v for k, v in test_dice.items()})
     logs.update({f"{prefix}/{k}": v for k, v in test_hd.items()})
     logs.update({f"{prefix}/LM/{k}": v for k, v in lm_metrics.items()})
+    logs.update({f"{prefix}/apex/{k}": v for k, v in apex_metrics.items()})
 
     if view:
         logs.update({f"{k.replace(prefix, f'{prefix}/{view}')}": v for k, v in logs.copy().items()})

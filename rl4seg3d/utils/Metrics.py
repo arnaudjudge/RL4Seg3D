@@ -7,6 +7,8 @@ from matplotlib import pyplot as plt
 from multiprocessing import Pool
 from tqdm import tqdm
 from itertools import repeat
+from scipy import ndimage
+from skimage.measure import find_contours
 
 from rl4seg3d.utils.cardiac_cycle_utils import estimate_num_cycles
 from vital.data.camus.config import Label
@@ -135,5 +137,57 @@ def mitral_valve_distance(segmentation, gt, spacing, mistake_distances=[5, 7.5],
                    "mae": mae.mean()}
     else:
         metrics = {"mse": np.asarray(mse), "mae_L": mae[..., 0], "mae_R": mae[..., 1], "mae": mae}
+    metrics.update(mistakes)
+    return metrics
+
+
+def find_apex(frame, labels=Label.LV):
+    """LV apex (row, col) of a (H, W) frame, apex up: vital's polar peak, else farthest contour point above the CoM.
+
+    vital needs a strict peak of the polar radius in the upper half, which blunt predicted apices often lack.
+    """
+    try:
+        return EchoMeasure._extract_landmarks_from_polar_contour(
+            frame, labels, polar_smoothing_factor=5e-2, base=False)[0]
+    except RuntimeError:
+        mask = np.isin(frame, labels)
+        contour = find_contours(mask, level=0.9)[0]
+        centered = contour - ndimage.center_of_mass(mask)
+        upper = centered[:, 0] < 0
+        if not upper.any():
+            raise RuntimeError("No contour point above the center of mass.")
+        return contour[upper][np.linalg.norm(centered[upper], axis=1).argmax()]
+
+
+def apex_distance(segmentation, gt, spacing, mistake_distances=[4.7, 7.5, 10], return_mean=True):
+    # 4.7 mm: half the mean GT myocardial thickness at the apex on the test set (9.4 mm)
+    # frames are transposed before landmark extraction, so (row, col) maps to (spacing[1], spacing[0])
+    spacing = np.asarray(spacing)[::-1]
+    mae = []
+    mistakes = dict((f"mistake_per_cycle_{d}mm", 0) for d in mistake_distances)
+
+    lv_area = EchoMeasure.structure_area(gt, labels=1)
+    n_cardiac_cycles, _, _ = estimate_num_cycles(lv_area)
+
+    for i in range(len(gt)):
+        try:
+            gt_apex = find_apex(gt[i].T)
+            p_apex = find_apex(segmentation[i].T)
+            mae += [np.linalg.norm((gt_apex - p_apex) * spacing)]
+            for dist in mistake_distances:
+                if mae[-1] > dist:
+                    mistakes[f"mistake_per_cycle_{dist}mm"] += 1
+        except Exception as e:
+            print(f"Apex exception: {e}")
+            mae += [segmentation.shape[-1] * spacing.max()]
+            for k in mistakes.keys():
+                mistakes[k] += 1
+
+    # normalize by number of cycles
+    for k in mistakes.keys():
+        mistakes[k] /= n_cardiac_cycles
+
+    mae = np.asarray(mae)
+    metrics = {"mae": mae.mean() if return_mean else mae}
     metrics.update(mistakes)
     return metrics

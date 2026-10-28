@@ -42,7 +42,7 @@ rich = "*"
 sh = { version = "*", markers = "sys_platform == 'win32'" }
 torchinfo = "*"
 SimpleITK = "*"
-scikit-image = "==0.18.0"
+scikit-image = "==0.22.0"
 scikit-learn = "*"
 nibabel = "*"
 monai= "==1.2.0"

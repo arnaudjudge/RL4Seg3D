@@ -349,7 +349,7 @@ class LazyEchoDataset(Dataset):
     """Loads and preprocesses files on-demand instead of all at once."""
 
     def __init__(self, input_path, transform=None, apply_eq_hist=False, file_match_regex=".*",
-                 view_mapping=None, case_ids=None, case_paths=None,
+                 view_mapping=None, default_view=None, case_ids=None, case_paths=None,
                  use_case_list_order=False, limit=None,
                  shard_id=0, num_shards=1, mirror_input_structure=False,
                  skip_existing=False, output_path=None, expect_reward_maps=False,
@@ -366,6 +366,9 @@ class LazyEchoDataset(Dataset):
         self.transform = transform
         self.apply_eq_hist = apply_eq_hist
         self.view_mapping = view_mapping or {}
+        self.default_view = default_view
+        if default_view is not None and str(default_view).lower() not in VIEW_MAP:
+            raise ValueError(f"default_view must be one of {sorted(VIEW_MAP)}, got {default_view!r}")
         # membership as a set; rank only when the work list carries a meaningful order
         self.case_ids = set(case_ids) if case_ids is not None else None
         self.case_rank = ({cid: i for i, cid in enumerate(case_ids)}
@@ -611,8 +614,8 @@ class LazyEchoDataset(Dataset):
                 meta["rel_dir"] = ""
         sample = {'image': MetaTensor(torch.tensor(data, dtype=torch.float32), meta=meta)}
 
-        if self.view_mapping:
-            view_str = self.view_mapping.get(case_id)
+        if self.view_mapping or self.default_view is not None:
+            view_str = self.view_mapping.get(case_id, self.default_view)
             view_id = VIEW_MAP.get(str(view_str).lower()) if view_str is not None else None
             if view_id is None:
                 print(f"WARNING: no usable view for {case_id} (got {view_str!r}); "
@@ -727,6 +730,12 @@ class RL4Seg3DPredictor:
 
         # numpy_arr_data = RL4Seg3DPredictor.get_array_dataset(cfg.input_path, cfg.apply_eq_hist, cfg.file_filter_regex)
         view_mapping = load_view_mapping(cfg.get("view_mapping", None))
+        default_view = cfg.get("default_view", None)
+        if not view_mapping and default_view is None and cfg.model.get("num_views", 0):
+            # A FiLM actor with no view is far worse than a conditioned one: on an A4C case it
+            # segmented every chamber, where the same case labelled A4C came out clean.
+            log.warning("The model is view-conditioned (FiLM) but neither view_mapping nor "
+                        "default_view is set: every case will be predicted UNCONDITIONED.")
         case_order_by = cfg.get("case_order_by", None)
         case_ids, case_paths = load_case_list(
             cfg.get("case_list", None),
@@ -742,6 +751,7 @@ class RL4Seg3DPredictor:
             apply_eq_hist=cfg.apply_eq_hist,
             file_match_regex=cfg.file_filter_regex,
             view_mapping=view_mapping,
+            default_view=default_view,
             case_ids=case_ids,
             case_paths=case_paths,
             use_case_list_order=bool(case_order_by),
